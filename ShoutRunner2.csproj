@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>ShoutRunner</AssemblyName>
     <RootNamespace>ShoutRunner</RootNamespace>
-    <Version>3.1.0.0</Version>
+    <Version>3.1.0.1</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>

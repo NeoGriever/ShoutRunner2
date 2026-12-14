@@ -5,7 +5,7 @@
     "Punchline": "Plan and run world-wide routes with visible progress.",
     "Description": "Plan and run FFXIV travel routes across data centers, worlds and cities. Organize reusable presets and monitor progress, actions and Gil changes. Open with /sr; start with /sr run; stop with /sr stop.",
     "InternalName": "ShoutRunner",
-    "AssemblyVersion": "3.1.0.0",
+    "AssemblyVersion": "3.1.0.1",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "Tags": [
@@ -15,11 +15,14 @@
       "Travel"
     ],
     "RepoUrl": "https://github.com/NeoGriever/ShoutRunner2",
-    "DownloadLinkInstall": "https://github.com/NeoGriever/ShoutRunner2/releases/download/v3.1.0.0/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/NeoGriever/ShoutRunner2/releases/download/v3.1.0.0/latest.zip",
+    "DownloadLinkInstall": "https://github.com/NeoGriever/ShoutRunner2/raw/main/plugins/ShoutRunner/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/NeoGriever/ShoutRunner2/raw/main/plugins/ShoutRunner/latest.zip",
     "IsHide": false,
     "IsTestingExclusive": false,
-    "LastUpdate": "1793031745",
-    "IconUrl": "https://raw.githubusercontent.com/NeoGriever/ShoutRunner2/main/images/icon.png"
+    "LastUpdate": 1797273581,
+    "IconUrl": "https://raw.githubusercontent.com/NeoGriever/ShoutRunner2/main/plugins/ShoutRunner/icon.png",
+    "TestingDalamudApiLevel": 15,
+    "TestingAssemblyVersion": "3.1.0.1",
+    "DownloadLinkTesting": "https://github.com/NeoGriever/ShoutRunner2/raw/main/plugins/ShoutRunner/latest.zip"
   }
 ]
