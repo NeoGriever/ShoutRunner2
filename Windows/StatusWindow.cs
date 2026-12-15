@@ -68,19 +68,24 @@ public sealed class StatusWindow : Window
             ImGui.SameLine();
             var pauseLabel = executor.IsPaused ? "Resume" : executor.PausePending ? "Cancel pause" : "Pause";
             if (ImGui.Button(pauseLabel)) executor.TogglePause();
-            ImGui.SameLine();
-            DrawRestart();
+            if (executor.CurrentPresetId != Guid.Empty)
+            {
+                ImGui.SameLine();
+                DrawRestart();
+            }
         }
         else if (!executor.RestartPending)
         {
+            ImGui.BeginDisabled(!config.HasSelection);
             if (ImGui.Button("Start")) executor.Start(config.Active);
+            ImGui.EndDisabled();
             if (config.Progress.Any(x => x.PresetId == config.ActivePresetId))
             {
                 ImGui.SameLine();
                 if (ImGui.Button("Reset")) executor.ResetProgress(config.ActivePresetId);
             }
         }
-        else ImGui.TextDisabled("Restarting...");
+        else if (ImGui.Button("Cancel restart")) executor.Stop();
     }
 
     private void DrawRestart()

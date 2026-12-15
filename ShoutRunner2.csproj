@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>ShoutRunner</AssemblyName>
     <RootNamespace>ShoutRunner</RootNamespace>
-    <Version>3.1.0.1</Version>
+    <Version>3.1.0.2</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
@@ -10,6 +10,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="ShoutRunner2.Tests/**/*.cs" />
+    <Content Include="ShoutRunner.json" Condition="'$(Configuration)' == 'Debug'" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="images/icon.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Visible>false</Visible>

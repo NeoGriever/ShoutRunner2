@@ -11,10 +11,38 @@ public sealed class LifestreamBridge(IDalamudPluginInterface pi)
     private readonly ICallGateSubscriber<bool> busy = pi.GetIpcSubscriber<bool>("Lifestream.IsBusy");
     private readonly ICallGateSubscriber<string, bool> change = pi.GetIpcSubscriber<string, bool>("Lifestream.ChangeWorld");
     private readonly ICallGateSubscriber<object> abort = pi.GetIpcSubscriber<object>("Lifestream.Abort");
+    public static readonly (string Key, string Label)[] Destinations =
+    [
+        ("", "Home world"), ("inn", "Go to Inn"), ("hinn", "Go to Inn on home world"),
+        ("gc", "Go to GC"), ("gcc", "Go to GC chest"), ("hc", "Go to GC on home world"),
+        ("mb", "Go to market board"), ("home", "Go to private house"), ("fc", "Go to FC estate"),
+        ("ws", "Go to workshop"), ("apt", "Go to apartment"), ("shared", "Go to shared estate"),
+        ("island", "Go to Island Sanctuary"),
+    ];
+    private readonly ICallGateSubscriber<string, object> execute = pi.GetIpcSubscriber<string, object>("Lifestream.ExecuteCommand");
+    private readonly ICallGateSubscriber<int?, object> inn = pi.GetIpcSubscriber<int?, object>("Lifestream.EnqueueLocalInnShortcut");
+    private readonly ICallGateSubscriber<int?, object> homeInn = pi.GetIpcSubscriber<int?, object>("Lifestream.EnqueueInnShortcut");
+    public bool Shortcut(string key)
+    {
+        if (key.Length == 0 || !Destinations.Any(d => d.Key == key)) return false;
+        try
+        {
+            if (key == "inn" && inn.HasAction) inn.InvokeAction(null);
+            else if (key == "hinn" && homeInn.HasAction) homeInn.InvokeAction(null);
+            else if (execute.HasAction) execute.InvokeAction(key);
+            else return Plugin.CommandManager.ProcessCommand("/li " + key);
+            return true;
+        }
+        catch (Exception ex) { Plugin.Log.Warning(ex, $"Lifestream shortcut {key} failed"); return false; }
+    }
+
+    private readonly ICallGateSubscriber<int> logout = pi.GetIpcSubscriber<int>("Lifestream.Logout");
     private readonly ICallGateSubscriber<string, bool> sameDc = pi.GetIpcSubscriber<string, bool>("Lifestream.CanVisitSameDC");
     private readonly ICallGateSubscriber<string, bool> crossDc = pi.GetIpcSubscriber<string, bool>("Lifestream.CanVisitCrossDC");
     private readonly ICallGateSubscriber<uint, byte, bool> teleport = pi.GetIpcSubscriber<uint, byte, bool>("Lifestream.Teleport");
     public bool Available => pi.InstalledPlugins.Any(p => p.InternalName.Equals("Lifestream", StringComparison.OrdinalIgnoreCase) && p.IsLoaded);
+    // Lifestream returns ECommons.ErrorCode.Success (0) when logout was queued.
+    public bool Logout() => Available && logout.HasFunction ? logout.InvokeFunc() == 0 : Plugin.SendChatCommand("/logout");
     public bool IsBusy()
     {
         try { return Available && busy.InvokeFunc(); }

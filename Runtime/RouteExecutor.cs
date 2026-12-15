@@ -11,11 +11,14 @@ namespace ShoutRunner.Runtime;
 
 public sealed class RouteExecutor : IDisposable
 {
-    private enum Phase { Idle, PickWorld, Travel, Actions, Wait, Move, RowDelay, Paused }
-    private enum TravelKind { World, City, Home }
+    private enum Phase { Idle, PickWorld, Travel, Actions, Wait, Move, RowDelay, Ending, Paused }
+    private enum TravelKind { World, City, Home, Shortcut }
     private readonly Config config;
     private readonly LifestreamBridge lifestream;
     private readonly NavmeshBridge navmesh;
+    public AutoRetainerBridge Retainers { get; }
+    private readonly EndSession endSession;
+    private EndRoutine? ending;
     private List<WorldJob> jobs = new();
     private readonly Dictionary<string, DateTime> retryAfter = new(StringComparer.OrdinalIgnoreCase);
     private Phase phase;
@@ -52,6 +55,8 @@ public sealed class RouteExecutor : IDisposable
     public RouteExecutor(Config config, LifestreamBridge lifestream, NavmeshBridge navmesh)
     {
         this.config = config; this.lifestream = lifestream; this.navmesh = navmesh;
+        Retainers = new AutoRetainerBridge(Plugin.PluginInterface);
+        endSession = new EndSession(lifestream, Retainers);
         Plugin.Framework.Update += Tick;
     }
     public bool IsRunning => phase != Phase.Idle;
@@ -151,7 +156,7 @@ public sealed class RouteExecutor : IDisposable
     {
         config.EventLog.Add(new RouteEvent
         {
-            AtUtc = DateTime.UtcNow, PresetId = CurrentPresetId,
+            AtUtc = DateTime.UtcNow, PresetId = CurrentPresetId == Guid.Empty ? config.ActivePresetId : CurrentPresetId,
             CurrentWorld = TravelObservation.World, TargetWorld = current?.World ?? "",
             DataCenter = current?.DataCenter ?? "", Message = message,
         });
@@ -160,15 +165,46 @@ public sealed class RouteExecutor : IDisposable
         Plugin.Log.Information(message);
     }
 
+#if DEBUG
+    private Guid testNodeId;
+    public Guid? TestingNodeId => IsRunning && CurrentPresetId == Guid.Empty ? testNodeId : null;
+
+    public void TestNode(RouteNode node, string region, IReadOnlyList<string>? selectedDcs)
+    {
+        if (IsRunning || RestartPending) return;
+        var (actions, message) = RoutePlanner.BuildNodeTest(node, config.Active, region, selectedDcs);
+        Status = message;
+        if (actions.Count == 0) return;
+        if (EndRoutine.Validate(actions) is { } problem) { Status = problem; return; }
+
+        // Reuse action handling without a preset ID, world checkpoints or a subsequent finish pass.
+        testNodeId = node.Id;
+        CurrentPresetId = Guid.Empty;
+        current = null;
+        progress = null;
+        pausePending = false;
+        ending = new EndRoutine(actions);
+        phase = Phase.Ending;
+        Log(message);
+    }
+#endif
+
     public bool Start(RoutePreset preset)
     {
-        if (IsRunning) return false;
+        if (IsRunning || RestartPending) return false;
+        if (preset.Id == Guid.Empty) { Status = "Select a preset"; return false; }
+        if (EndRoutine.Validate(RoutePlanner.BuildFinish(config.FinishNodes)) is { } error) { Status = error; return false; }
         jobs = RoutePlanner.Build(preset);
         if (jobs.Count == 0) { Status = "No worlds in this preset"; return false; }
         var currentRegion = TravelObservation.RegionOf(TravelObservation.World);
         var open = jobs.Where(j => !config.Progress.Any(p => p.PresetId == preset.Id && p.NodeId == j.NodeId
             && p.World.Equals(j.World, StringComparison.OrdinalIgnoreCase)
             && p.Result is WorldResult.Complete or WorldResult.Inaccessible)).ToList();
+        if (open.Count == 0)
+        {
+            Status = "Already completed. Reset preset progress to run again.";
+            return false;
+        }
         if (open.Any(j => j.Region != currentRegion) && !config.AllowCrossRegion)
         {
             Status = "Physical data center travel is disabled"; return false;
@@ -177,9 +213,9 @@ public sealed class RouteExecutor : IDisposable
             if (!config.Progress.Any(p => p.PresetId == preset.Id && p.NodeId == job.NodeId && p.World.Equals(job.World, StringComparison.OrdinalIgnoreCase)))
                 config.Progress.Add(new WorldProgress { PresetId = preset.Id, NodeId = job.NodeId, World = job.World, DataCenter = job.DataCenter });
         config.Save();
+        current = null;
+        progress = null;
         CurrentPresetId = preset.Id;
-        config.AutoResumePresetId = preset.Id;
-        config.Save();
         phase = Phase.PickWorld;
         pausePending = false;
         SampleGil(config.GilPresetId != preset.Id || !config.GilStart.HasValue);
@@ -191,12 +227,13 @@ public sealed class RouteExecutor : IDisposable
     public Guid CurrentPresetId { get; private set; }
     public void Stop()
     {
+        if (RestartPending) { restartAt = DateTime.MinValue; Status = "Restart cancelled"; }
+        ending = null;
         if (!IsRunning) return;
         if (phase == Phase.Travel && (travelSent || lifestream.IsBusy())) lifestream.Abort();
         if (phase == Phase.Move || (phase == Phase.Paused && beforePause == Phase.Move)) navmesh.Stop();
         ResetUnfinishedTravelTimers();
         current = null; progress = null; phase = Phase.Idle; pausePending = false;
-        config.AutoResumePresetId = null; config.Save();
         Status = "Stopped"; Log("Route stopped");
     }
     public void TogglePause()
@@ -214,6 +251,7 @@ public sealed class RouteExecutor : IDisposable
         {
             var pausedFor = DateTime.UtcNow - pausedAt;
             if (beforePause is Phase.Wait or Phase.RowDelay) readySince += pausedFor;
+            if (beforePause == Phase.Ending) ending?.Resume(pausedFor);
             if (beforePause == Phase.Move) phaseStarted += pausedFor;
             foreach (var item in config.Progress.Where(p => p.PresetId == CurrentPresetId && !p.ArrivalConfirmed
                 && p.Result is WorldResult.Traveling or WorldResult.Deferred))
@@ -227,11 +265,12 @@ public sealed class RouteExecutor : IDisposable
             phase = Phase.Paused; Status = "Paused";
         }
     }
-    public void ResetProgress(Guid presetId)
+    public void ResetProgress(Guid presetId, bool keepLog = false)
     {
         if (IsRunning) return;
         config.Progress.RemoveAll(x => x.PresetId == presetId);
-        config.EventLog.RemoveAll(x => x.PresetId == presetId);
+        retryAfter.Clear();
+        if (!keepLog) config.EventLog.RemoveAll(x => x.PresetId == presetId);
         if (config.GilPresetId == presetId)
         {
             config.GilStart = null; config.GilLast = null; config.GilPresetId = Guid.Empty;
@@ -277,13 +316,13 @@ public sealed class RouteExecutor : IDisposable
             var preset = config.Presets.FirstOrDefault(p => p.Id == restartPresetId);
             if (preset != null)
             {
-                ResetProgress(preset.Id);
+                ResetProgress(preset.Id, keepLog: true);
                 Start(preset);
             }
             return;
         }
         if (RestartPending) return;
-        if (IsRunning && now >= nextGilPoll)
+        if (IsRunning && ending == null && now >= nextGilPoll)
         {
             nextGilPoll = now.AddMilliseconds(300);
             SampleGil();
@@ -299,6 +338,7 @@ public sealed class RouteExecutor : IDisposable
         var oldRow = rowIndex;
         switch (phase)
         {
+            case Phase.Ending: TickEnding(now); break;
             case Phase.PickWorld: PickWorld(now); break;
             case Phase.Travel: TickTravel(now); break;
             case Phase.Actions: TickActions(now); break;
@@ -331,9 +371,10 @@ public sealed class RouteExecutor : IDisposable
         var remaining = jobs.Where(j => ProgressOf(j).Result is not (WorldResult.Complete or WorldResult.Inaccessible)).ToList();
         if (remaining.Count == 0)
         {
-            phase = Phase.Idle; Status = "All worlds completed";
-            config.AutoResumePresetId = null; config.Save();
-            Log("Preset completed"); return;
+            ending = new EndRoutine(RoutePlanner.BuildFinish(config.FinishNodes));
+            phase = Phase.Ending;
+            Log("All worlds completed");
+            return;
         }
         current = RouteScheduler.ChooseNext(remaining, ProgressOf,
             j => !retryAfter.TryGetValue(Key(j), out var until) || until <= now,
@@ -349,15 +390,13 @@ public sealed class RouteExecutor : IDisposable
         actionIndex = resumeActions ? Math.Max(0, progress.ActionIndex) : 0;
         rowIndex = resumeActions ? Math.Max(0, progress.RowIndex) : 0;
         if (resumeActions && Enum.TryParse<TravelKind>(progress.PendingTravel, out var pendingKind)
-            && pendingKind is TravelKind.Home or TravelKind.City)
+            && pendingKind is TravelKind.Home or TravelKind.City or TravelKind.Shortcut)
         {
             BeginTravel(pendingKind, progress.PendingTarget);
             return;
         }
         var actualRegion = TravelObservation.RegionOf(TravelObservation.World);
-        if (current.Region != actualRegion &&
-            !(config.AllowCrossRegion && (current.Region == "Oceania"
-                || (actualRegion == "Oceania" && current.World.Equals(TravelObservation.HomeWorld, StringComparison.OrdinalIgnoreCase)))))
+        if (!CanTravel(actualRegion, current.Region, current.World))
         {
             StopWithError($"Travel from {actualRegion} to {current.Region} / {current.World} is unavailable");
             return;
@@ -368,6 +407,56 @@ public sealed class RouteExecutor : IDisposable
             ArrivedWorld();
         else BeginTravel(TravelKind.World, current.World);
     }
+    private void TickEnding(DateTime now)
+    {
+        var routine = ending!;
+        var step = routine.Current?.Node;
+        if (step != null)
+        {
+            Status = CurrentPresetId == Guid.Empty ? $"Test: {step.Kind}" : $"End step {routine.Index + 1}: {step.Kind}";
+            if (step.Kind is NodeKind.AutoMode or NodeKind.MultiMode or NodeKind.Relog && !Retainers.Available)
+            {
+                StopWithError("End routine requires AutoRetainer");
+                return;
+            }
+        }
+        try
+        {
+            var result = routine.Tick(now, endSession);
+            switch (result)
+            {
+                case EndResult.RunAction:
+                    actionIndex = rowIndex = 0;
+                    phase = Phase.Actions;
+                    break;
+                case EndResult.Next:
+                    Log($"{Status} completed");
+                    routine.Advance();
+                    break;
+                case EndResult.Restart:
+                    ending = null;
+                    phase = Phase.Idle;
+                    Log("Preset completed, restarting");
+                    RequestRestart(CurrentPresetId);
+                    break;
+                case EndResult.Finished:
+                    ending = null;
+                    phase = Phase.Idle;
+                    Status = CurrentPresetId == Guid.Empty ? "Node test completed" : "Preset completed";
+                    Log(Status);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            StopWithError($"{Status}: {ex.Message}");
+        }
+    }
+
+    private bool CanTravel(string from, string to, string world) =>
+        from == to || (config.AllowCrossRegion && (to == "Oceania" ||
+            (from == "Oceania" && world.Equals(TravelObservation.HomeWorld, StringComparison.OrdinalIgnoreCase))));
+
     private void BeginTravel(TravelKind kind, string target)
     {
         travelKind = kind; travelTarget = target;
@@ -391,6 +480,7 @@ public sealed class RouteExecutor : IDisposable
     private bool TargetReached() => travelKind switch
     {
         TravelKind.World or TravelKind.Home => TravelObservation.World.Equals(travelTarget, StringComparison.OrdinalIgnoreCase),
+        TravelKind.Shortcut => sawBusy,
         TravelKind.City => (TravelObservation.InCity(travelTarget)
                 || (targetTerritory != 0 && Plugin.ClientState.TerritoryType == targetTerritory))
             && (sawBusy || TravelObservation.MapId != beforeMap || Plugin.ClientState.TerritoryType != beforeTerritory),
@@ -435,17 +525,26 @@ public sealed class RouteExecutor : IDisposable
                 { StopWithError($"City aetheryte is unavailable: {travelTarget}"); return; }
                 accepted = lifestream.Teleport(aetheryte.AetheryteId, aetheryte.SubIndex);
             }
+            else if (travelKind == TravelKind.Shortcut) accepted = lifestream.Shortcut(travelTarget);
             else accepted = lifestream.ChangeWorld(travelTarget);
             if (!accepted)
             {
                 if (travelKind == TravelKind.World) { FailTravel("Lifestream rejected travel"); return; }
                 StopWithError($"Lifestream rejected travel to {travelTarget}"); return;
             }
+            if (travelKind == TravelKind.Shortcut) sawBusy = lifestream.IsBusy();
             travelSent = true; phaseStarted = now; readySince = DateTime.MinValue;
             Log($"Travel started: {travelTarget}"); return;
         }
-        var busy = lifestream.IsBusy() || TravelObservation.TeleportBusy;
-        if (busy) { sawBusy = true; readySince = DateTime.MinValue; return; }
+        if (travelKind == TravelKind.Shortcut && !lifestream.Available)
+        { StopWithError("Lifestream unloaded during travel"); return; }
+        var busy = lifestream.IsBusy();
+        if (busy || TravelObservation.TeleportBusy)
+        {
+            if (busy || travelKind != TravelKind.Shortcut) sawBusy = true;
+            readySince = DateTime.MinValue;
+            return;
+        }
         if (!TargetReached())
         {
             readySince = DateTime.MinValue;
@@ -458,14 +557,15 @@ public sealed class RouteExecutor : IDisposable
     }
     private void CompleteTravel()
     {
-        Log($"Arrival confirmed: {travelTarget} ({TravelObservation.World})");
+        Log(travelKind == TravelKind.Shortcut ? $"Lifestream finished: {travelTarget}" :
+            $"Arrival confirmed: {travelTarget} ({TravelObservation.World})");
         travelSent = false;
         if (progress != null)
         {
             progress.PendingTravel = ""; progress.PendingTarget = "";
             config.Save();
         }
-        if (travelKind == TravelKind.World) ArrivedWorld();
+        if (travelKind == TravelKind.World && ending == null) ArrivedWorld();
         else { actionIndex++; rowIndex = 0; phase = Phase.Actions; }
     }
     private void ArrivedWorld()
@@ -494,10 +594,10 @@ public sealed class RouteExecutor : IDisposable
     }
     private void StopWithError(string message)
     {
+        ending = null;
         if (progress != null) { progress.Result = WorldResult.Deferred; progress.Detail = message; config.Save(); }
         ResetUnfinishedTravelTimers();
         phase = Phase.Idle; Status = message;
-        config.AutoResumePresetId = null; config.Save();
         Log($"Error: {message}");
     }
     private void ResetUnfinishedTravelTimers()
@@ -509,17 +609,38 @@ public sealed class RouteExecutor : IDisposable
     }
     private void TickActions(DateTime now)
     {
-        if (current == null || progress == null) { phase = Phase.PickWorld; return; }
-        if (actionIndex >= current.Actions.Count)
+        RouteAction action;
+        if (ending != null)
         {
-            progress.Result = WorldResult.Complete; progress.Detail = "All actions completed";
-            config.Save(); Log($"{current.World} completed");
-            current = null; progress = null; phase = Phase.PickWorld; return;
+            if (actionIndex > 0)
+            {
+                ending.Advance();
+                phase = Phase.Ending;
+                return;
+            }
+            action = ending.Current!;
         }
-        var action = current.Actions[actionIndex];
+        else
+        {
+            if (current == null || progress == null) { phase = Phase.PickWorld; return; }
+            if (actionIndex >= current.Actions.Count)
+            {
+                progress.Result = WorldResult.Complete; progress.Detail = "All actions completed";
+                config.Save(); Log($"{current.World} completed");
+                current = null; progress = null; phase = Phase.PickWorld; return;
+            }
+            action = current.Actions[actionIndex];
+        }
         var node = action.Node; activeNode = node;
         switch (node.Kind)
         {
+            case NodeKind.World:
+                var from = TravelObservation.RegionOf(TravelObservation.World);
+                var to = TravelObservation.RegionOf(action.Target);
+                if (!CanTravel(from, to, action.Target))
+                { StopWithError($"Travel from {from} to {to} is unavailable"); return; }
+                BeginTravel(TravelKind.World, action.Target);
+                break;
             case NodeKind.City:
                 activeCity = action.Target;
                 if (TravelObservation.InCity(action.Target)
@@ -528,6 +649,8 @@ public sealed class RouteExecutor : IDisposable
                 { actionIndex++; break; }
                 BeginTravel(TravelKind.City, action.Target); break;
             case NodeKind.Home:
+                if (!string.IsNullOrEmpty(node.Shortcut))
+                { BeginTravel(TravelKind.Shortcut, node.Shortcut); break; }
                 if (TravelObservation.World.Equals(TravelObservation.HomeWorld, StringComparison.OrdinalIgnoreCase))
                 { actionIndex++; break; }
                 BeginTravel(TravelKind.Home, TravelObservation.HomeWorld); break;
@@ -550,12 +673,13 @@ public sealed class RouteExecutor : IDisposable
         if (rowIndex >= node.Rows.Count) { rowIndex = 0; actionIndex++; return; }
         var row = node.Rows[rowIndex];
         if (!row.Enabled || string.IsNullOrWhiteSpace(row.Text)) { rowIndex++; return; }
-        if (node.Kind == NodeKind.Cmd && !row.Text.TrimStart().StartsWith('/'))
-        { Log($"Invalid command skipped: {row.Text}"); rowIndex++; return; }
-        var command = node.Kind == NodeKind.Cmd ? row.Text.Trim() :
+        var command = node.Kind == NodeKind.Cmd ? config.FormatCommand(row.Text) :
             $"/{(row.Speech == SpeechKind.Shout ? "shout" : row.Speech == SpeechKind.Yell ? "yell" : "say")} {row.Text}";
         if (Plugin.SendChatCommand(command)) Log($"{node.Kind} submitted: {command}");
+        else if (ending != null) { StopWithError($"Finish {node.Kind} rejected"); return; }
         else Log($"{node.Kind} rejected: {command}");
+        // A command such as /sr stop can change the phase synchronously.
+        if (phase != Phase.Actions) return;
         rowIndex++;
         readySince = now.AddSeconds(Math.Max(0, row.DelaySeconds));
         phase = Phase.RowDelay;

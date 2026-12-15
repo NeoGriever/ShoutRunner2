@@ -5,7 +5,7 @@
     "Punchline": "Plan and run world-wide routes with visible progress.",
     "Description": "Plan and run FFXIV travel routes across data centers, worlds and cities. Organize reusable presets and monitor progress, actions and Gil changes. Open with /sr; start with /sr run; stop with /sr stop.",
     "InternalName": "ShoutRunner",
-    "AssemblyVersion": "3.1.0.1",
+    "AssemblyVersion": "3.1.0.2",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "Tags": [
@@ -19,10 +19,10 @@
     "DownloadLinkUpdate": "https://github.com/NeoGriever/ShoutRunner2/raw/main/plugins/ShoutRunner/latest.zip",
     "IsHide": false,
     "IsTestingExclusive": false,
-    "LastUpdate": 1797273581,
+    "LastUpdate": 1797355770,
     "IconUrl": "https://raw.githubusercontent.com/NeoGriever/ShoutRunner2/main/plugins/ShoutRunner/icon.png",
     "TestingDalamudApiLevel": 15,
-    "TestingAssemblyVersion": "3.1.0.1",
+    "TestingAssemblyVersion": "3.1.0.2",
     "DownloadLinkTesting": "https://github.com/NeoGriever/ShoutRunner2/raw/main/plugins/ShoutRunner/latest.zip"
   }
 ]

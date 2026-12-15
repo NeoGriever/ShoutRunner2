@@ -5,10 +5,11 @@ using System.Numerics;
 using System.IO;
 using Dalamud.Configuration;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace ShoutRunner;
 
-public enum NodeKind { Phys, Log, World, City, Speak, Wait, Goto, Home, Cmd }
+public enum NodeKind { Phys, Log, World, City, Speak, Wait, Goto, Home, Cmd, Logout, Relog, AutoMode, MultiMode, Restart, Pause }
 public enum SpeechKind { Shout, Yell, Say }
 public enum WorldResult { Pending, Traveling, Running, Complete, Deferred, Inaccessible }
 
@@ -28,6 +29,9 @@ public sealed class RouteNode
 {
     public Guid Id = Guid.NewGuid();
     public NodeKind Kind;
+    public string Shortcut = "";
+    public ulong CharacterId;
+    public string Character = "";
     public bool Enabled = true;
     public bool Collapsed;
     public string Name = "";
@@ -45,10 +49,11 @@ public sealed class RouteNode
     public bool UseCustomColor;
     public Vector4 Color = new(0.3f, 0.5f, 0.7f, 1);
 
-    public RouteNode Copy() => new()
+    public RouteNode Copy(bool includeChildren = true) => new()
     {
+        Shortcut = Shortcut, CharacterId = CharacterId, Character = Character,
         Kind = Kind, Enabled = Enabled, Collapsed = Collapsed, Name = Name,
-        Choices = new(Choices), All = All, Children = Children.Select(x => x.Copy()).ToList(),
+        Choices = new(Choices), All = All, Children = includeChildren ? Children.Select(x => x.Copy()).ToList() : [],
         Rows = Rows.Select(x => x.Copy()).ToList(), DelaySeconds = DelaySeconds,
         WaitLifestream = WaitLifestream, WaitNavmesh = WaitNavmesh,
         Position = Position, MapId = MapId, IgnoreMapCheck = IgnoreMapCheck, ArrivalRadius = ArrivalRadius,
@@ -63,7 +68,10 @@ public sealed class RoutePreset
     public string Name = "Preset";
     public bool IsDefault;
     public List<RouteNode> Nodes = new();
-    public RoutePreset Copy(string name) => new() { Name = name, Nodes = Nodes.Select(n => n.Copy()).ToList() };
+    public RoutePreset Copy(string name) => new()
+    {
+        Name = name, Nodes = Nodes.Select(n => n.Copy()).ToList(),
+    };
 }
 
 [Serializable]
@@ -111,12 +119,39 @@ public sealed class Config : IPluginConfiguration
     public const int CurrentVersion = 2;
     public int Version { get; set; } = CurrentVersion;
     public List<RoutePreset> Presets = new();
-    public Guid ActivePresetId;
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<RouteNode> FinishNodes = DefaultFinish();
+
+    private static List<RouteNode> DefaultFinish() =>
+    [
+        new() { Kind = NodeKind.Pause, DelaySeconds = 5 },
+        new() { Kind = NodeKind.Home },
+    ];
+
+    [JsonIgnore] public Guid ActivePresetId;
+    private readonly RoutePreset empty = new() { Id = Guid.Empty, Name = "" };
+    [JsonIgnore] public bool HasSelection => Active.Id != Guid.Empty;
+    [JsonIgnore] public RoutePreset Active => Presets.FirstOrDefault(p => p.Id == ActivePresetId) ?? empty;
+
+    public RoutePreset? FindPreset(string name)
+    {
+        name = name.Trim();
+        return name.Length == 0 ? (HasSelection ? Active : null)
+            : Presets.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
+
     public bool AllowCrossRegion;
+    public bool EchoPlainCommands = true;
+
+    public string FormatCommand(string text)
+    {
+        var trimmed = text.Trim();
+        return EchoPlainCommands && trimmed.Length > 0 && !trimmed.StartsWith('/') ? "/echo " + trimmed : trimmed;
+    }
+
     public List<TradeIncident> TradeIncidents = new();
     public List<WorldProgress> Progress = new();
     public List<RouteEvent> EventLog = new();
-    public Guid? AutoResumePresetId;
     public Guid GilPresetId;
     public long? GilStart;
     public long? GilLast;
@@ -128,7 +163,18 @@ public sealed class Config : IPluginConfiguration
         Config config;
         if (File.Exists(path))
         {
-            try { config = FromJson(File.ReadAllText(path)); }
+            try
+            {
+                var data = JObject.Parse(File.ReadAllText(path));
+                // Never activate a preset-specific logout, relog or restart for every route.
+                if (data["Presets"] is JArray presets && presets.OfType<JObject>().Any(p =>
+                    p["FinishNodes"] is JArray { Count: > 0 } || p["EndSteps"] is JArray { Count: > 0 }))
+                {
+                    var backup = path + ".before-global-finish.bak";
+                    if (!File.Exists(backup)) File.Copy(path, backup);
+                }
+                config = FromData(data);
+            }
             catch (Exception ex)
             {
                 Plugin.Log.Error(ex, $"Cannot read {path}; original file was preserved.");
@@ -150,8 +196,6 @@ public sealed class Config : IPluginConfiguration
         {
             config.Presets.Add(CreateDefaultPreset());
         }
-        if (config.Presets.All(p => p.Id != config.ActivePresetId))
-            config.ActivePresetId = config.Presets[0].Id;
         return config;
     }
 
@@ -160,7 +204,6 @@ public sealed class Config : IPluginConfiguration
         var config = new Config();
         var preset = CreateDefaultPreset();
         config.Presets.Add(preset);
-        config.ActivePresetId = preset.Id;
         return config;
     }
 
@@ -179,7 +222,6 @@ public sealed class Config : IPluginConfiguration
         return preset;
     }
 
-    public RoutePreset Active => Presets.First(p => p.Id == ActivePresetId);
     public void Save()
     {
         var directory = Plugin.PluginInterface.GetPluginConfigDirectory();
@@ -190,11 +232,18 @@ public sealed class Config : IPluginConfiguration
         File.Move(temp, path, true);
     }
     public string ToJson() => JsonConvert.SerializeObject(this, Formatting.Indented);
-    public static Config FromJson(string json)
+    public static Config FromJson(string json) => FromData(JObject.Parse(json));
+
+    private static Config FromData(JObject data)
     {
-        var config = JsonConvert.DeserializeObject<Config>(json) ?? new Config();
+        var config = data.ToObject<Config>() ?? new Config();
+        NormalizeNodes(config.FinishNodes ??= DefaultFinish(), new HashSet<Guid>());
+        var presetIds = new HashSet<Guid> { Guid.Empty };
         foreach (var preset in config.Presets ?? new List<RoutePreset>())
-            NormalizeNodes(preset.Nodes ?? new List<RouteNode>(), new HashSet<Guid>());
+        {
+            if (!presetIds.Add(preset.Id)) presetIds.Add(preset.Id = Guid.NewGuid());
+            NormalizeNodes(preset.Nodes ??= new(), new HashSet<Guid>());
+        }
         return config;
     }
 

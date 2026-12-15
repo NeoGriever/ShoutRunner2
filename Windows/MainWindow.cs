@@ -8,10 +8,10 @@ using ShoutRunner.Runtime;
 
 namespace ShoutRunner.Windows;
 
-public sealed class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
     private static readonly NodeKind[] Kinds = Enum.GetValues<NodeKind>();
-    private static readonly string[] Labels = ["Phys", "Log", "World", "City", "Speak", "Wait", "Goto", "Home", "Cmd"];
+    private static readonly string[] Labels = ["Phys", "Log", "World", "City", "Speak", "Wait", "Goto", "Lifestream", "Cmd", "Logout", "Relog", "Auto", "Multi", "Restart", "Pause"];
     private static readonly (string Label, string Region)[] RegionChoices =
         [("EU", "Europe"), ("NA", "North America"), ("OCE", "Oceania"), ("JP", "Japan")];
     private static readonly string[] Cities =
@@ -26,10 +26,7 @@ public sealed class MainWindow : Window
     private List<RouteNode>? selectedSiblings;
     private RouteNode? selectedNode;
     private int selectedDepth = -1;
-    private string newPresetName = "New Preset";
     private string renamePresetName = "";
-    private Guid renamePresetId = Guid.Empty;
-    private bool confirmPresetDelete;
 
     public MainWindow(Config config, RouteExecutor executor, LifestreamBridge lifestream, NavmeshBridge navmesh, TradeInterceptor trades)
         : base("ShoutRunner##main")
@@ -48,7 +45,8 @@ public sealed class MainWindow : Window
         { ImGui.SameLine(); ImGui.TextDisabled($"{job.Region} / {job.DataCenter} / {job.World}"); }
         if (ImGui.BeginTabBar("##tabs"))
         {
-            if (ImGui.BeginTabItem("Route")) { DrawRoute(); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem("Route")) { DrawEditor(false); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem("Finish")) { DrawEditor(true); ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem("Preview")) { DrawPreview(); ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem("Progress")) { DrawProgress(); ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem("Trade interceptor")) { DrawTrades(); ImGui.EndTabItem(); }
@@ -59,159 +57,260 @@ public sealed class MainWindow : Window
             ImGui.EndTabBar();
         }
     }
-    private void DrawRoute()
+    private bool finish;
+    private bool adding;
+    private Guid editorPreset;
+    private Guid deletePresetId;
+    private string Label(NodeKind kind) => !finish && kind == NodeKind.Home ? "Home" : Labels[(int)kind];
+    private List<RouteNode> Roots => finish ? config.FinishNodes : config.Active.Nodes;
+    private IEnumerable<NodeKind> EditorKinds => Kinds.Where(k => finish || k <= NodeKind.Cmd);
+
+    private void DrawEditor(bool isFinish)
     {
-        if (executor.IsRunning) ImGui.BeginDisabled();
-        DrawPresets();
-        if (executor.IsRunning) ImGui.EndDisabled();
-        ImGui.Separator();
-        if (!executor.IsRunning)
+        if (finish != isFinish || editorPreset != config.ActivePresetId)
         {
+            finish = isFinish;
+            ResetEditor();
+        }
+        ImGui.PushID(finish ? "finish" : "route");
+        ImGui.BeginDisabled(executor.IsRunning || executor.RestartPending);
+        if (finish)
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Shared routine for all presets. Runs after the main route finishes.");
+        }
+        else DrawPresets();
+        ImGui.EndDisabled();
+        ImGui.Separator();
+        if (!finish) DrawRunBar();
+        ImGui.BeginDisabled((!finish && !config.HasSelection) || executor.IsRunning || executor.RestartPending);
+        DrawBulkToolbar();
+        ImGui.EndDisabled();
+        ImGui.Separator();
+        ImGui.BeginChild("##nodes", new Vector2(0, 0), false);
+        if (finish && EndRoutine.Validate(RoutePlanner.BuildFinish(config.FinishNodes)) is { } problem)
+            ImGui.TextColored(new Vector4(1, .5f, .3f, 1), problem);
+        DrawNodes(Roots, 0, "", null);
+        ImGui.EndChild();
+        ImGui.PopID();
+    }
+
+    private void DrawRunBar()
+    {
+        var count = RoutePlanner.Build(config.Active).Count;
+        var label = $"World Jobs: {count}";
+        var right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        if (executor.RestartPending)
+        {
+            if (ImGui.Button("Cancel restart")) executor.Stop();
+        }
+        else if (!executor.IsRunning)
+        {
+            ImGui.BeginDisabled(!config.HasSelection || count == 0);
             if (ImGui.Button("Run")) executor.Start(config.Active);
-            Tooltip("Start this preset.");
+            ImGui.EndDisabled();
+            Tooltip("Start the selected preset and the shared finish routine.");
         }
         else
         {
-            if (!executor.CanPause) ImGui.BeginDisabled();
-            if (ImGui.Button(executor.IsPaused ? "Resume" : "Pause")) executor.TogglePause();
-            Tooltip("Pause or resume.");
-            if (!executor.CanPause) ImGui.EndDisabled();
-            ImGui.SameLine(); if (ImGui.Button("Stop")) executor.Stop();
-            Tooltip("Stop the route.");
+            if (ImGui.Button(executor.IsPaused ? "Resume" : executor.PausePending ? "Cancel pause" : "Pause")) executor.TogglePause();
+            ImGui.SameLine();
+            if (ImGui.Button("Stop")) executor.Stop();
         }
         ImGui.SameLine();
-        var count = RoutePlanner.Build(config.Active).Count;
-        ImGui.TextDisabled($"{count} world jobs");
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), right - ImGui.CalcTextSize(label).X));
+        ImGui.TextDisabled(label);
         ImGui.Separator();
-        if (executor.IsRunning) ImGui.BeginDisabled();
-        DrawBulkToolbar();
-        DrawAddBar();
-        ImGui.Separator();
-        ImGui.BeginChild("##nodes", new Vector2(0, 0), false);
-        DrawNodes(config.Active.Nodes, 0, "", null);
-        ImGui.EndChild();
-        if (executor.IsRunning) ImGui.EndDisabled();
     }
-    private bool PresetNameExists(string name, Guid? exceptId = null) =>
-        config.Presets.Any(p => p.Id != exceptId && p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    private void ResetEditor()
+    {
+        ClearSelection();
+        adding = false;
+        editorPreset = config.ActivePresetId;
+        renamePresetName = config.Active.Name;
+    }
+
+    private void SelectPreset(RoutePreset? preset, bool create = false)
+    {
+        if (create && preset != null) config.Presets.Add(preset);
+        config.ActivePresetId = preset?.Id ?? Guid.Empty;
+        ResetEditor();
+        if (create) config.Save();
+    }
 
     private void DrawPresets()
     {
         var active = config.Active;
-        if (renamePresetId != active.Id)
-        {
-            renamePresetId = active.Id;
-            renamePresetName = active.Name;
-        }
-
-        ImGui.TextUnformatted("Selected preset");
-        ImGui.SetNextItemWidth(310);
-        if (ImGui.BeginCombo("##presetSelection", active.Name))
-        {
-            foreach (var p in config.Presets)
-                if (ImGui.Selectable(p.Name + "##" + p.Id, p.Id == config.ActivePresetId))
-                { config.ActivePresetId = p.Id; ClearSelection(); config.Save(); }
-            ImGui.EndCombo();
-        }
-        Tooltip("Select the route preset to edit.");
+        var right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        var style = ImGui.GetStyle();
+        var buttonSpace = ImGui.CalcTextSize("SAVDUPDEL+").X + style.FramePadding.X * 8 + style.ItemSpacing.X * 4 + 24;
+        var width = Math.Clamp((ImGui.GetContentRegionAvail().X - buttonSpace) * .5f, 85, 310);
+        ImGui.BeginDisabled(!config.HasSelection);
+        ImGui.BeginDisabled(active.IsDefault);
+        ImGui.SetNextItemWidth(width);
+        ImGui.InputText("##renamePreset", ref renamePresetName, 80);
         ImGui.SameLine();
-        if (ImGui.Button("Duplicate"))
+        ImGui.BeginDisabled(string.IsNullOrWhiteSpace(renamePresetName));
+        if (ImGui.Button("SAV"))
         {
-            var baseName = active.Name + " copy";
-            var name = baseName;
-            for (var i = 2; PresetNameExists(name); i++) name = baseName + " " + i;
-            var copy = active.Copy(name);
-            config.Presets.Add(copy); config.ActivePresetId = copy.Id;
-            ClearSelection(); config.Save();
+            active.Name = renamePresetName = renamePresetName.Trim();
+            config.Save();
         }
-        Tooltip("Create a copy of the selected preset.");
+        ImGui.EndDisabled();
+        Tooltip("Save preset name.");
+        ImGui.EndDisabled();
         ImGui.SameLine();
-        if (active.IsDefault) ImGui.BeginDisabled();
-        if (ImGui.Button("Delete"))
-        { confirmPresetDelete = true; ImGui.OpenPopup("Delete preset?##shoutrunner"); }
-        if (active.IsDefault) ImGui.EndDisabled();
-        Tooltip("Delete the selected preset after confirmation.");
-
-        if (ImGui.BeginPopupModal("Delete preset?##shoutrunner"))
+        if (ImGui.Button("DUP")) SelectPreset(active.Copy(active.Name + " copy"), true);
+        Tooltip("Duplicate this route preset.");
+        ImGui.SameLine();
+        ImGui.BeginDisabled(active.IsDefault);
+        if (ImGui.Button("DEL"))
         {
-            ImGui.TextWrapped("Delete this preset and its saved progress and events? This cannot be undone.");
-            if (ImGui.Button("Cancel")) { confirmPresetDelete = false; ImGui.CloseCurrentPopup(); }
+            deletePresetId = active.Id;
+            ImGui.OpenPopup("Delete preset?");
+        }
+        Tooltip("Delete this preset.");
+        ImGui.EndDisabled();
+        ImGui.EndDisabled();
+        if (ImGui.BeginPopupModal("Delete preset?"))
+        {
+            if (deletePresetId != active.Id) ImGui.CloseCurrentPopup();
+            ImGui.TextUnformatted($"Delete {active.Name}, its progress and events?");
+            if (ImGui.Button("Cancel")) ImGui.CloseCurrentPopup();
             ImGui.SameLine();
-            if (ImGui.Button("Delete permanently") && confirmPresetDelete && !config.Active.IsDefault)
+            if (ImGui.Button("Delete permanently") && active.Id == deletePresetId && config.HasSelection && !active.IsDefault)
             {
-                var id = config.ActivePresetId;
-                config.Presets.RemoveAll(p => p.Id == id);
-                config.Progress.RemoveAll(p => p.PresetId == id);
-                config.EventLog.RemoveAll(e => e.PresetId == id);
-                if (config.AutoResumePresetId == id) config.AutoResumePresetId = null;
-                config.ActivePresetId = config.Presets[0].Id;
-                ClearSelection(); config.Save();
-                confirmPresetDelete = false;
+                config.Presets.Remove(active);
+                config.Progress.RemoveAll(p => p.PresetId == active.Id);
+                config.EventLog.RemoveAll(e => e.PresetId == active.Id);
+                SelectPreset(null);
+                config.Save();
                 ImGui.CloseCurrentPopup();
             }
             ImGui.EndPopup();
         }
-
-        ImGui.Separator();
-        ImGui.TextUnformatted("Rename selected preset");
-        if (active.IsDefault) ImGui.BeginDisabled();
-        ImGui.SetNextItemWidth(310);
-        ImGui.InputText("##renamePreset", ref renamePresetName, 80);
-        ImGui.SameLine();
-        var rename = renamePresetName.Trim();
-        var canRename = rename.Length > 0 && !rename.Equals(active.Name, StringComparison.Ordinal)
-            && !PresetNameExists(rename, active.Id);
-        if (!canRename) ImGui.BeginDisabled();
-        if (ImGui.Button("Save name"))
-        { active.Name = rename; config.Save(); }
-        if (!canRename) ImGui.EndDisabled();
-        if (active.IsDefault) ImGui.EndDisabled();
-
-        ImGui.Spacing();
-        ImGui.TextUnformatted("Create a new preset");
-        ImGui.SetNextItemWidth(310);
-        ImGui.InputText("##newPresetName", ref newPresetName, 80);
-        ImGui.SameLine();
-        var newName = newPresetName.Trim();
-        var canCreate = newName.Length > 0 && !PresetNameExists(newName);
-        if (!canCreate) ImGui.BeginDisabled();
-        if (ImGui.Button("Create"))
+        ImGui.SameLine(0, 16);
+        var comboX = right - width - ImGui.CalcTextSize("+").X - style.FramePadding.X * 2 - style.ItemSpacing.X;
+        if (comboX < ImGui.GetCursorPosX()) ImGui.NewLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), comboX));
+        ImGui.SetNextItemWidth(width);
+        if (ImGui.BeginCombo("##presetSelection", config.HasSelection ? config.Active.Name : "Select preset..."))
         {
-            var preset = new RoutePreset { Name = newName };
-            config.Presets.Add(preset); config.ActivePresetId = preset.Id;
-            ClearSelection(); config.Save();
-        }
-        if (!canCreate) ImGui.EndDisabled();
-    }
-    private void DrawBulkToolbar()
-    {
-        var refs = SelectedRefs();
-        var valid = refs.Count > 0 && !executor.IsRunning;
-        var sameParent = valid && refs.All(r => ReferenceEquals(r.Siblings, refs[0].Siblings));
-        if (!valid) ImGui.BeginDisabled();
-        if (!sameParent) ImGui.BeginDisabled();
-        if (ImGui.SmallButton("Up")) MoveSelected(-1);
-        Tooltip("Move selected nodes up.");
-        ImGui.SameLine(); if (ImGui.SmallButton("Down")) MoveSelected(1);
-        Tooltip("Move selected nodes down.");
-        if (!sameParent) ImGui.EndDisabled();
-        ImGui.SameLine(); if (ImGui.SmallButton("Duplicate")) DuplicateSelected();
-        Tooltip("Copy selected nodes.");
-        ImGui.SameLine(); if (ImGui.SmallButton("Delete")) DeleteSelected();
-        Tooltip("Delete selected nodes.");
-        if (!valid) ImGui.EndDisabled();
-        ImGui.SameLine(); ImGui.TextDisabled($"{selected.Count} selected (same level)");
-        if (!valid || selectedDepth <= 0) return;
-        var parents = ParentListsAtDepth(selectedDepth).ToList();
-        if (parents.Count <= 1) return;
-        ImGui.SameLine(); ImGui.SetNextItemWidth(220);
-        if (ImGui.BeginCombo("Move to", "Choose parent..."))
-        {
-            for (var i = 0; i < parents.Count; i++)
-                if (ImGui.Selectable(parents[i].Label + "##move" + i)) MoveSelectedTo(parents[i].Siblings);
+            if (ImGui.Selectable("No preset##none", !config.HasSelection)) SelectPreset(null);
+            foreach (var p in config.Presets)
+            {
+                ImGui.PushID(p.Id.ToString());
+                if (ImGui.Selectable(p.Name, p.Id == config.ActivePresetId)) SelectPreset(p);
+                Tooltip($"Preset ID: {p.Id}");
+                ImGui.PopID();
+            }
             ImGui.EndCombo();
         }
+        ImGui.SameLine();
+        if (ImGui.Button("+")) SelectPreset(new RoutePreset { Name = "Empty Preset" }, true);
+        Tooltip("Create an empty preset.");
     }
+
+    private enum Edit { None, Delete, Duplicate, Up, Down }
+    private static float ControlsWidth => ImGui.GetFrameHeight() * 4 + 6;
+
+    private static Edit DrawControls(bool canUp, bool canDown)
+    {
+        var edit = Edit.None;
+        var size = new Vector2(ImGui.GetFrameHeight());
+        if (ImGui.Button("X", size)) edit = Edit.Delete;
+        Tooltip("Delete with children.");
+        ImGui.SameLine(0, 2);
+        if (ImGui.Button("D", size)) edit = Edit.Duplicate;
+        Tooltip("Duplicate with children.");
+        ImGui.SameLine(0, 2);
+        ImGui.BeginDisabled(!canUp);
+        if (ImGui.ArrowButton("##up", ImGuiDir.Up)) edit = Edit.Up;
+        ImGui.EndDisabled();
+        Tooltip("Move up.");
+        ImGui.SameLine(0, 2);
+        ImGui.BeginDisabled(!canDown);
+        if (ImGui.ArrowButton("##down", ImGuiDir.Down)) edit = Edit.Down;
+        ImGui.EndDisabled();
+        Tooltip("Move down.");
+        return edit;
+    }
+
+    private void DrawBulkToolbar()
+    {
+        var top = ImGui.GetCursorPosY();
+        var right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - ControlsWidth;
+        if (ImGui.Button("+ Add")) adding = !adding;
+        var refs = SelectedRefs();
+        if (adding) DrawAddBar(right);
+        else
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled($"Selected: {refs.Count}");
+            if (refs.Count > 0 && selectedDepth > 0)
+            {
+                var parents = ParentListsAtDepth(selectedDepth).ToList();
+                if (parents.Count > 1)
+                {
+                    ImGui.SameLine();
+                    if (ImGui.GetCursorPosX() + 190 > right) ImGui.NewLine();
+                    ImGui.SetNextItemWidth(180);
+                    if (ImGui.BeginCombo("##move", "Move to..."))
+                    {
+                        for (var i = 0; i < parents.Count; i++)
+                            if (ImGui.Selectable(parents[i].Label + "##move" + i)) MoveSelectedTo(parents[i].Siblings);
+                        ImGui.EndCombo();
+                    }
+                }
+            }
+        }
+        // Keep the selection controls on the first line even if Add wraps.
+        var bottom = ImGui.GetCursorPosY();
+        ImGui.SetCursorPos(new Vector2(right, top));
+        ImGui.BeginDisabled(refs.Count == 0);
+        var same = refs.Count > 0 && refs.All(r => ReferenceEquals(r.Siblings, refs[0].Siblings));
+        var edit = DrawControls(same, same);
+        ImGui.EndDisabled();
+        ImGui.SetCursorPosY(Math.Max(bottom, ImGui.GetCursorPosY()));
+        switch (edit)
+        {
+            case Edit.Delete: DeleteSelected(); break;
+            case Edit.Duplicate: DuplicateSelected(); break;
+            case Edit.Up: MoveSelected(-1); break;
+            case Edit.Down: MoveSelected(1); break;
+        }
+    }
+
+    private void DrawRowControls(RouteNode node, List<RouteNode> nodes)
+    {
+        var index = nodes.IndexOf(node);
+        var edit = DrawControls(index > 0, index + 1 < nodes.Count);
+        switch (edit)
+        {
+            case Edit.Delete:
+                nodes.RemoveAt(index);
+                var remaining = SelectedRefs();
+                ClearSelection();
+                foreach (var item in remaining) SelectNode(item.Node, item.Siblings, item.Depth);
+                break;
+            case Edit.Duplicate: nodes.Insert(index + 1, node.Copy()); break;
+            case Edit.Up: (nodes[index - 1], nodes[index]) = (node, nodes[index - 1]); break;
+            case Edit.Down: (nodes[index + 1], nodes[index]) = (node, nodes[index + 1]); break;
+            default: return;
+        }
+        config.Save();
+    }
+
+    private void SelectNode(RouteNode node, List<RouteNode> siblings, int depth)
+    {
+        if (selectedDepth != depth) ClearSelection();
+        selected.Add(node.Id);
+        selectedSiblings = siblings;
+        selectedNode = node;
+        selectedDepth = depth;
+    }
+
     private void MoveSelected(int direction)
     {
         var refs = SelectedRefs();
@@ -263,15 +362,16 @@ public sealed class MainWindow : Window
     private List<NodeRef> SelectedRefs()
     {
         var result = new List<NodeRef>();
+        if (selected.Count == 0) return result;
         void Visit(List<RouteNode> nodes, int depth)
         {
             foreach (var node in nodes)
             {
                 if (selected.Contains(node.Id)) result.Add(new NodeRef(node, nodes, depth));
-                Visit(node.Children, depth + 1);
+                Visit(node.Children, ChildDepth(node, depth));
             }
         }
-        Visit(config.Active.Nodes, 0);
+        Visit(Roots, 0);
         return result;
     }
     private IEnumerable<(List<RouteNode> Siblings, string Label)> ParentListsAtDepth(int depth)
@@ -286,66 +386,81 @@ public sealed class MainWindow : Window
         {
             foreach (var node in nodes)
             {
-                var label = path + Labels[(int)node.Kind] + " " + Summary(node);
-                if (currentDepth + 1 == depth && node.Kind == requiredParentKind)
+                var label = path + Label(node.Kind) + " " + Summary(node);
+                if (ChildDepth(node, currentDepth) == depth && node.Kind == requiredParentKind)
                     result.Add((node.Children, label));
-                else if (currentDepth + 1 < depth) Visit(node.Children, currentDepth + 1, label + " / ");
+                else if (ChildDepth(node, currentDepth) < depth) Visit(node.Children, ChildDepth(node, currentDepth), label + " / ");
             }
         }
-        Visit(config.Active.Nodes, 0, "");
+        Visit(Roots, 0, "");
         return result;
     }
-    private void DrawAddBar()
+    // A standalone Finish city has the same child rules as a city under a world.
+    private static int ChildDepth(RouteNode node, int depth) => node.Kind == NodeKind.City ? 4 : depth + 1;
+
+    private void DrawAddBar(float right)
     {
-        ImGui.TextUnformatted("Add node:"); ImGui.SameLine();
         var parent = selectedNode;
-        var children = parent == null ? config.Active.Nodes :
-            parent.Kind is NodeKind.Phys or NodeKind.Log or NodeKind.World or NodeKind.City ? parent.Children : selectedSiblings ?? config.Active.Nodes;
-        var depth = parent == null ? 0 :
-            parent.Kind is NodeKind.Phys or NodeKind.Log or NodeKind.World or NodeKind.City
-                ? selectedDepth + 1 : selectedDepth;
-        for (var i = 0; i < Kinds.Length; i++)
+        var container = parent?.Kind is NodeKind.Phys or NodeKind.Log or NodeKind.World or NodeKind.City;
+        var children = container ? parent!.Children : selectedSiblings ?? Roots;
+        var depth = parent == null ? 0 : container ? ChildDepth(parent, selectedDepth) : selectedDepth;
+        foreach (var kind in EditorKinds)
         {
-            if (i > 0) ImGui.SameLine(0, 2);
-            var allowed = Allowed(Kinds[i], depth) && !executor.IsRunning;
-            if (!allowed) ImGui.BeginDisabled();
-            ColoredButton(Kinds[i], Labels[i] + "##add" + i, false, () =>
+            var allowed = Allowed(kind, depth);
+            var label = Label(kind);
+            ImGui.SameLine(0, 3);
+            if (ImGui.GetCursorPosX() + ImGui.CalcTextSize(label).X + 2 * ImGui.GetStyle().FramePadding.X + 4 > right)
+                ImGui.NewLine();
+            ImGui.BeginDisabled(!allowed);
+            ColoredButton(kind, label + "##add", false, () =>
             {
-                var node = NewNode(Kinds[i]); children.Add(node); config.Save();
-                ClearSelection(); selected.Add(node.Id); selectedSiblings = children;
-                selectedNode = node; selectedDepth = depth;
+                var node = NewNode(kind);
+                children.Add(node);
+                ClearSelection();
+                SelectNode(node, children, depth);
+                adding = false;
+                config.Save();
             });
-            if (!allowed) ImGui.EndDisabled();
-            Tooltip("Add " + Labels[i] + " node.");
+            ImGui.EndDisabled();
+            Tooltip(KindTooltip(kind));
         }
     }
-    private static bool Allowed(NodeKind kind, int depth) => depth switch
+
+    private bool Allowed(NodeKind kind, int depth) => depth switch
     {
-        0 => kind == NodeKind.Phys,
+        0 => kind == NodeKind.Phys || (finish && kind >= NodeKind.City),
         1 => kind == NodeKind.Log,
         2 => kind == NodeKind.World,
-        3 => kind is NodeKind.City or NodeKind.Cmd,
-        4 => kind is NodeKind.Speak or NodeKind.Wait or NodeKind.Goto or NodeKind.Home or NodeKind.Cmd,
+        3 => kind is NodeKind.City or NodeKind.Cmd || (finish && kind >= NodeKind.Speak),
+        4 => kind is NodeKind.Speak or NodeKind.Wait or NodeKind.Goto or NodeKind.Home or NodeKind.Cmd
+            || (finish && kind > NodeKind.Cmd),
         _ => false,
     };
     private static RouteNode NewNode(NodeKind kind)
     {
         var node = new RouteNode { Kind = kind };
+        if (kind == NodeKind.Pause) node.DelaySeconds = 5;
         if (kind == NodeKind.Phys) node.Choices.Add("Europe");
         if (kind is NodeKind.Log or NodeKind.World) node.All = true;
         if (kind == NodeKind.City) node.Choices.Add("Gridania");
         if (kind is NodeKind.Speak or NodeKind.Cmd) node.Rows.Add(new TextRow());
         return node;
     }
-    private void DrawNodes(List<RouteNode> nodes, int depth, string region, IReadOnlyList<string>? selectedDcs)
+    private void DrawNodes(List<RouteNode> nodes, int depth, string region, IReadOnlyList<string>? selectedDcs, int level = 0)
     {
         foreach (var node in nodes.ToList())
         {
             ImGui.PushID(node.Id.ToString());
-            ImGui.Indent(depth == 0 ? 0 : 22);
-            var color = NodeColor(node);
             ImGui.Spacing();
-            var headerMin = ImGui.GetCursorScreenPos();
+            var start = ImGui.GetCursorScreenPos();
+            ImGui.SetCursorScreenPos(start + new Vector2(0, 3));
+            ImGui.BeginDisabled(executor.IsRunning || executor.RestartPending);
+            DrawRowControls(node, nodes);
+            var indent = ControlsWidth + 8 + level * 22;
+            ImGui.Indent(indent);
+            var color = NodeColor(node);
+            var headerMin = start + new Vector2(indent, 0);
+            ImGui.SetCursorScreenPos(headerMin);
             var headerHeight = ImGui.GetFrameHeight() + 6f;
             var headerMax = headerMin + new Vector2(ImGui.GetContentRegionAvail().X, headerHeight);
             var headerColor = new Vector4(color.X, color.Y, color.Z,
@@ -361,9 +476,7 @@ public sealed class MainWindow : Window
             var picked = selected.Contains(node.Id);
             if (ImGui.Checkbox("##select", ref picked))
             {
-                if (picked && selectedDepth != depth) ClearSelection();
-                if (picked)
-                { selected.Add(node.Id); selectedSiblings = nodes; selectedNode = node; selectedDepth = depth; }
+                if (picked) SelectNode(node, nodes, depth);
                 else
                 {
                     selected.Remove(node.Id);
@@ -382,22 +495,49 @@ public sealed class MainWindow : Window
             Tooltip("Enable this node.");
             ImGui.SameLine();
             var toggleMin = ImGui.GetCursorScreenPos();
-            var toggleWidth = Math.Max(1f, headerMax.X - toggleMin.X - 6f);
+            var toggleEnd = headerMax.X - 6f;
+#if DEBUG
+            var testing = executor.TestingNodeId == node.Id;
+            var testLabel = testing ? "Stop" : "Test";
+            var testWidth = ImGui.CalcTextSize(testLabel).X + 2 * ImGui.GetStyle().FramePadding.X;
+            toggleEnd -= testWidth + 6f;
+#endif
+            var toggleWidth = Math.Max(1f, toggleEnd - toggleMin.X);
             if (ImGui.InvisibleButton("##toggle-settings", new Vector2(toggleWidth, ImGui.GetFrameHeight())))
             { node.Collapsed = !node.Collapsed; config.Save(); }
             var indicator = node.Collapsed ? "> " : "v ";
-            drawList.PushClipRect(toggleMin, headerMax, true);
+            drawList.PushClipRect(toggleMin, new Vector2(toggleEnd, headerMax.Y), true);
             drawList.AddText(toggleMin + new Vector2(2f, 2f),
                 ImGui.GetColorU32(node.Enabled && brightness > .55f
                     ? new Vector4(.08f, .08f, .08f, 1) : Vector4.One),
-                indicator + Labels[(int)node.Kind] + "  " + Summary(node));
+                indicator + Label(node.Kind) + "  " + Summary(node));
             drawList.PopClipRect();
             ImGui.PopStyleColor();
+            ImGui.EndDisabled();
+#if DEBUG
+            ImGui.SameLine(0, 6);
+            ImGui.BeginDisabled(!testing && (executor.IsRunning || executor.RestartPending));
+            if (ImGui.Button(testLabel, new Vector2(testWidth, ImGui.GetFrameHeight())))
+            {
+                if (testing) executor.Stop();
+                else executor.TestNode(node, region, selectedDcs);
+            }
+            ImGui.EndDisabled();
+            Tooltip(testing ? "Stop this test." : node.Kind switch
+            {
+                NodeKind.Phys or NodeKind.Log => "Check this filter without running its children.",
+                NodeKind.World or NodeKind.City => "Travel to the first eligible destination without running child nodes.",
+                NodeKind.Restart => "Run the selected route once without Finish or changing saved progress.",
+                _ => "Run only this node once. Actions are real.",
+            });
+#endif
             ImGui.SetCursorScreenPos(new Vector2(headerMin.X, headerMax.Y + 3f));
             if (!node.Collapsed)
             {
+                ImGui.BeginDisabled(executor.IsRunning || executor.RestartPending);
                 DrawKindBar(node, depth);
                 DrawNodeFields(node, region, selectedDcs);
+                ImGui.EndDisabled();
             }
             var nextRegion = node.Kind == NodeKind.Phys ? node.Choices.FirstOrDefault() ?? "" : region;
             var nextDcs = node.Kind == NodeKind.Log
@@ -405,32 +545,36 @@ public sealed class MainWindow : Window
                     ? WorldCatalog.WorldsInRegion(nextRegion).Select(w => w.DataCenter).Distinct().ToList()
                     : node.Choices.ToList())
                 : selectedDcs;
-            if (node.Children.Count > 0) DrawNodes(node.Children, depth + 1, nextRegion, nextDcs);
-            ImGui.Unindent(depth == 0 ? 0 : 22);
+            ImGui.Unindent(indent);
+            if (node.Children.Count > 0) DrawNodes(node.Children, ChildDepth(node, depth), nextRegion, nextDcs, level + 1);
             ImGui.PopID();
         }
     }
     private void DrawKindBar(RouteNode node, int depth)
     {
-        for (var i = 0; i < Kinds.Length; i++)
+        var first = true;
+        foreach (var kind in EditorKinds.Where(k => Allowed(k, depth)))
         {
-            if (i > 0) ImGui.SameLine(0, 2);
-            var kind = Kinds[i];
-            var allowed = Allowed(kind, depth) && !executor.IsRunning
-                && (kind == node.Kind || kind is NodeKind.Phys or NodeKind.Log or NodeKind.World or NodeKind.City
-                    || node.Children.Count == 0);
-            if (!allowed) ImGui.BeginDisabled();
-            ColoredButton(kind, Labels[i] + "##kind", node.Kind == kind, () =>
+            if (!first) ImGui.SameLine(0, 2);
+            first = false;
+            var label = Label(kind);
+            if (ImGui.GetContentRegionAvail().X < ImGui.CalcTextSize(label).X + 54) ImGui.NewLine();
+            var blocked = node.Kind != kind && node.Children.Count != 0;
+            ImGui.BeginDisabled(blocked);
+            ColoredButton(kind, label + "##kind", node.Kind == kind, () =>
             {
                 if (node.Kind == kind) return;
-                node.Kind = kind; node.Rows.Clear(); node.Choices.Clear(); node.All = false;
-                if (kind is NodeKind.Speak or NodeKind.Cmd) node.Rows.Add(new TextRow());
+                var defaults = NewNode(kind);
+                node.Kind = kind;
+                node.Rows = defaults.Rows;
+                node.Choices = defaults.Choices;
+                node.All = defaults.All;
+                node.DelaySeconds = defaults.DelaySeconds;
+                node.Shortcut = "";
                 config.Save();
             }, node.Kind == kind && node.UseCustomColor ? node.Color : null);
-            if (!allowed) ImGui.EndDisabled();
-            Tooltip(!allowed && node.Children.Count > 0 && kind is NodeKind.Cmd or NodeKind.Speak or NodeKind.Wait or NodeKind.Goto or NodeKind.Home
-                ? "Move child nodes first."
-                : KindTooltip(kind));
+            ImGui.EndDisabled();
+            Tooltip(blocked ? "Move child nodes first." : KindTooltip(kind));
         }
         ImGui.SameLine();
         var swatchWidth = ImGui.GetFrameHeight();
@@ -495,7 +639,20 @@ public sealed class MainWindow : Window
                 Tooltip("Skip map check. Five-minute limit.");
                 if (ImGui.InputFloat("Arrival radius", ref node.ArrivalRadius, .1f)) { node.ArrivalRadius = Math.Max(.2f, node.ArrivalRadius); config.Save(); }
                 break;
-            case NodeKind.Home: ImGui.TextDisabled("Travel to home world; continue with next node on arrival."); break;
+            case NodeKind.Home:
+                ImGui.SetNextItemWidth(290);
+                if (ImGui.BeginCombo("Destination", DestinationLabel(node)))
+                {
+                    foreach (var (key, label) in LifestreamBridge.Destinations)
+                        if (ImGui.Selectable(label, key == node.Shortcut)) { node.Shortcut = key; config.Save(); }
+                    ImGui.EndCombo();
+                }
+                break;
+            case NodeKind.Relog: DrawCharacter(node); break;
+            case NodeKind.Pause:
+                if (ImGui.InputFloat("Seconds", ref node.DelaySeconds, 1)) { node.DelaySeconds = Math.Max(0, node.DelaySeconds); config.Save(); }
+                break;
+            default: ImGui.TextDisabled(KindTooltip(node.Kind)); break;
         }
     }
     private void DrawRegionChoices(RouteNode node)
@@ -862,7 +1019,13 @@ public sealed class MainWindow : Window
         NodeKind.Speak => "Shout, Yell, or Say.",
         NodeKind.Wait => "Wait for conditions.",
         NodeKind.Goto => "Navigate to coordinates.",
-        NodeKind.Home => "Return home.",
+        NodeKind.Home => "Travel to the home world or another Lifestream destination.",
+        NodeKind.Logout => "Log out to the title screen.",
+        NodeKind.Relog => "Switch to a registered AutoRetainer character.",
+        NodeKind.AutoMode => "Enable AutoRetainer Auto mode.",
+        NodeKind.MultiMode => "Enable AutoRetainer Multimode.",
+        NodeKind.Restart => "Repeat the entire preset until stopped. Must be last.",
+        NodeKind.Pause => "Wait for the specified number of seconds.",
         _ => "Run /commands.",
     };
     private void DrawRows(RouteNode node)
@@ -889,17 +1052,10 @@ public sealed class MainWindow : Window
                     ImGui.SameLine(0, 2);
                 }
             }
-            var invalid = node.Kind == NodeKind.Cmd && !string.IsNullOrWhiteSpace(row.Text) && !row.Text.TrimStart().StartsWith('/');
-            if (invalid) ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(1, .15f, .15f, 1));
             ImGui.SetNextItemWidth(330);
             if (ImGui.InputText("##text", ref row.Text, 500)) config.Save();
-            Tooltip(node.Kind == NodeKind.Cmd
-                ? "Command must start with /."
-                : "Chat message.");
-            if (invalid)
-                ImGui.GetWindowDrawList().AddRect(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(),
-                    ImGui.GetColorU32(new Vector4(1, .1f, .1f, 1)));
-            if (invalid) ImGui.PopStyleColor();
+            if (node.Kind == NodeKind.Cmd) CommandHint(row.Text);
+            else Tooltip("Chat message.");
             ImGui.SameLine();
             var delayStep = node.Kind == NodeKind.Cmd ? 1f : .5f;
             if (ImGui.SmallButton("-")) { row.DelaySeconds = Math.Max(0, row.DelaySeconds - delayStep); config.Save(); }
@@ -918,15 +1074,22 @@ public sealed class MainWindow : Window
         if (ImGui.SmallButton("+ row")) { node.Rows.Add(new TextRow()); config.Save(); }
         Tooltip("Add row.");
     }
+    private static string DestinationLabel(RouteNode node) =>
+        LifestreamBridge.Destinations.FirstOrDefault(d => d.Key == node.Shortcut).Label ?? "Unknown destination";
     private static string Summary(RouteNode node) => node.Kind switch
     {
         NodeKind.Phys => node.Choices.FirstOrDefault() ?? "Choose region",
         NodeKind.Log or NodeKind.World => node.All ? "All" : string.Join(", ", node.Choices),
         NodeKind.City => string.Join(", ", node.Choices),
         NodeKind.Speak or NodeKind.Cmd => $"{node.Rows.Count} rows",
-        NodeKind.Wait => $"{node.DelaySeconds:F1}s",
+        NodeKind.Wait or NodeKind.Pause => $"{node.DelaySeconds:F1}s",
         NodeKind.Goto => $"Map {node.MapId} / {node.Position}",
-        _ => "Home world",
+        NodeKind.Home => DestinationLabel(node),
+        NodeKind.Relog => node.CharacterId == 0 ? "Choose character..." : node.Character,
+        NodeKind.AutoMode => "AutoRetainer Auto mode",
+        NodeKind.MultiMode => "AutoRetainer Multimode",
+        NodeKind.Restart => "Repeat preset",
+        _ => "To title screen",
     };
     private static Vector4 NodeColor(RouteNode node) => node.UseCustomColor ? node.Color : DefaultNodeColor(node.Kind);
     private static Vector4 DefaultNodeColor(NodeKind kind) => kind switch
@@ -935,6 +1098,9 @@ public sealed class MainWindow : Window
         NodeKind.World => new(.25f, .68f, .75f, 1), NodeKind.City => new(.27f, .70f, .45f, 1),
         NodeKind.Speak => new(.85f, .65f, .20f, 1), NodeKind.Wait => new(.70f, .60f, .30f, 1),
         NodeKind.Goto => new(.35f, .75f, .50f, 1), NodeKind.Home => new(.70f, .40f, .65f, 1),
+        NodeKind.AutoMode or NodeKind.MultiMode or NodeKind.Relog => new(.22f, .66f, .60f, 1),
+        NodeKind.Logout or NodeKind.Restart => new(.78f, .36f, .33f, 1),
+        NodeKind.Pause => new(.70f, .60f, .30f, 1),
         _ => new(.60f, .60f, .60f, 1),
     };
     private static void ColoredButton(NodeKind kind, string label, bool active, Action clicked, Vector4? custom = null)
@@ -952,7 +1118,7 @@ public sealed class MainWindow : Window
             && selectedJobs.Any(j => j.NodeId == p.NodeId && j.World.Equals(p.World, StringComparison.OrdinalIgnoreCase))).ToList();
         var done = items.Count(p => p.Result is WorldResult.Complete or WorldResult.Inaccessible);
         ImGui.TextUnformatted($"{done}/{items.Count} worlds finished");
-        if (!executor.IsRunning && ImGui.Button("Reset preset progress")) executor.ResetProgress(config.ActivePresetId);
+        if (config.HasSelection && !executor.IsRunning && !executor.RestartPending && ImGui.Button("Reset preset progress")) executor.ResetProgress(config.ActivePresetId);
         ImGui.ProgressBar(executor.OverallCompletion(config.ActivePresetId), new Vector2(-1, 0));
         if (ImGui.BeginTable("##progress", 6, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH))
         {
@@ -1038,9 +1204,11 @@ public sealed class MainWindow : Window
     }
     private void DrawSettings()
     {
+        DrawCommandProtection();
         if (ImGui.Checkbox("Allow travel to Oceania from other physical regions", ref config.AllowCrossRegion)) config.Save();
         ImGui.TextDisabled("Other cross-region directions remain unavailable.");
         ImGui.TextUnformatted($"Lifestream: {(lifestream.Available ? "loaded" : "missing")}");
         ImGui.TextUnformatted($"vnavmesh: {(navmesh.Available ? "loaded" : "missing")}");
+        ImGui.TextUnformatted($"AutoRetainer: {(executor.Retainers.Available ? "loaded" : "missing")}");
     }
 }

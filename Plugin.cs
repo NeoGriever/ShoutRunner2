@@ -30,7 +30,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly LifestreamBridge lifestream;
     private readonly NavmeshBridge navmesh;
     private readonly TradeInterceptor trades;
-    private bool resumeChecked;
     public Config Configuration { get; }
     public RouteExecutor Executor { get; }
 
@@ -50,7 +49,7 @@ public sealed class Plugin : IDalamudPlugin
         windows.AddWindow(statusWindow);
         Framework.Update += OnUpdate;
         ToastGui.ErrorToast += OnErrorToast;
-        CommandManager.AddHandler("/sr", new CommandInfo(OnCommand) { HelpMessage = "Open ShoutRunner or use /sr run, /sr stop." });
+        CommandManager.AddHandler("/sr", new CommandInfo(OnCommand) { HelpMessage = "Open ShoutRunner or use /sr run [preset name], /sr stop." });
         PluginInterface.UiBuilder.Draw += windows.Draw;
         PluginInterface.UiBuilder.OpenMainUi += main.Open;
         PluginInterface.UiBuilder.OpenConfigUi += main.Open;
@@ -59,24 +58,25 @@ public sealed class Plugin : IDalamudPlugin
     private void OnUpdate(IFramework _)
     {
         trades.Tick();
-        if (resumeChecked || !PlayerState.IsLoaded || !lifestream.Available) return;
-        resumeChecked = true;
-        if (Configuration.AutoResumePresetId is { } id)
-        {
-            var preset = Configuration.Presets.Find(p => p.Id == id);
-            if (preset != null) Executor.Start(preset);
-            else { Configuration.AutoResumePresetId = null; Configuration.Save(); }
-        }
     }
     private void OnErrorToast(ref Dalamud.Game.Text.SeStringHandling.SeString message, ref bool handled) => Executor.OnTravelError(message.TextValue);
     private void OnCommand(string _, string args)
     {
-        switch (args.Trim().ToLowerInvariant())
+        var parts = args.Trim().Split([' ', '\t'], 2, StringSplitOptions.TrimEntries);
+        if (parts[0].Equals("run", StringComparison.OrdinalIgnoreCase))
         {
-            case "run": Executor.Start(Configuration.Active); break;
-            case "stop": Executor.Stop(); break;
-            default: main.Open(); break;
+            var name = parts.Length > 1 ? parts[1] : "";
+            var preset = Configuration.FindPreset(name);
+            if (preset == null) ChatGui.PrintError(name == "" ? "ShoutRunner: select a preset." : $"ShoutRunner: preset '{name}' not found.");
+            else if (Executor.IsRunning || Executor.RestartPending) ChatGui.PrintError("ShoutRunner is already running.");
+            else
+            {
+                Configuration.ActivePresetId = preset.Id;
+                if (!Executor.Start(preset)) ChatGui.PrintError($"ShoutRunner: {Executor.Status}");
+            }
         }
+        else if (args.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase)) Executor.Stop();
+        else main.Open();
     }
     public static bool SendChatCommand(string command) => ChatBox.Send(command);
     public void Dispose()
